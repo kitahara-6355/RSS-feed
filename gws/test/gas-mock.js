@@ -38,6 +38,11 @@ const Utilities = {
   Charset: { UTF_8: 'utf8' },
   computeDigest: (alg, s) => Array.from(crypto.createHash(alg).update(s, 'utf8').digest()).map((b) => (b > 127 ? b - 256 : b)),
   sleep: () => {},
+  // 日本時間で、使っている書式の文字（yyyy MM dd HH mm）だけ置き換える
+  formatDate: (d, tz, f) => {
+    const [y, mo, da, h, mi] = new Date(d.getTime() + 9 * 3600 * 1000).toISOString().split(/[-T:]/);
+    return f.replace('yyyy', y).replace('MM', mo).replace('dd', da).replace('HH', h).replace('mm', mi);
+  },
   parseCsv: (text) => parseCsv(text)
 };
 
@@ -59,10 +64,14 @@ function parseCsv(text) {
   return rows;
 }
 
-function makeSheet(name) {
+function makeSheet(name, parent) {
   let data = [];
   const sheet = {
     name,
+    getName: () => name,
+    getParent: () => parent,
+    getMaxRows: () => 1000,
+    getMaxColumns: () => 26,
     data: () => data,
     getLastRow: () => {
       let n = data.length;
@@ -81,6 +90,7 @@ function makeSheet(name) {
           return range;
         },
         setValue: (v) => range.setValues([[v]]),
+        getValue: () => range.getValues()[0][0],
         setFontWeight: () => range,
         insertCheckboxes: () => range,
         clearDataValidations: () => range,
@@ -97,14 +107,17 @@ function makeSheet(name) {
 
 function makeSpreadsheet(id) {
   const sheets = {};
-  return {
+  const book = {
     sheets,
+    setSpreadsheetTimeZone: () => {},
+    getSpreadsheetTimeZone: () => 'Asia/Tokyo',
     getId: () => id,
     getUrl: () => 'https://docs.google.com/spreadsheets/d/' + id + '/edit',
     getSheetByName: (n) => sheets[n] || null,
-    insertSheet: (n) => (sheets[n] = makeSheet(n)),
+    insertSheet: (n) => (sheets[n] = makeSheet(n, book)),
     deleteSheet: (sh) => { delete sheets[sh.name]; }
   };
+  return book;
 }
 
 function cloneSpreadsheet(src, id) {
@@ -126,8 +139,28 @@ function loadGas(dir, { fetchMap = {}, properties = {} } = {}) {
     if (fetchMap[url] === undefined) return { getResponseCode: () => 404, getContentText: () => '' };
     return { getResponseCode: () => 200, getContentText: () => fetchMap[url] };
   };
+  const mails = [];
+  const triggers = [];
+  const trigger = (fn) => {
+    const chain = new Proxy({}, {
+      get: (_, k) => (k === 'create' ? () => { triggers.push({ getHandlerFunction: () => fn }); } : () => chain)
+    });
+    return chain;
+  };
   const ctx = {
     console,
+    // 送り込む版（dist/）だけが使うサービス。外には出ない
+    LanguageApp: { translate: (s) => '訳:' + s },
+    MailApp: { sendEmail: (m) => { mails.push(m); } },
+    Session: { getEffectiveUser: () => ({ getEmail: () => 'me@example.com' }) },
+    LockService: { getScriptLock: () => ({ waitLock: () => {}, tryLock: () => true, releaseLock: () => {} }) },
+    ScriptApp: {
+      WeekDay: { MONDAY: 'MONDAY' },
+      getProjectTriggers: () => triggers.slice(),
+      deleteTrigger: (t) => { triggers.splice(triggers.indexOf(t), 1); },
+      newTrigger: trigger,
+      getService: () => ({ getUrl: () => 'https://script.example/exec' })
+    },
     XmlService,
     Utilities,
     UrlFetchApp: {
@@ -136,8 +169,9 @@ function loadGas(dir, { fetchMap = {}, properties = {} } = {}) {
     },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => properties[k] || null }) },
     SpreadsheetApp: {
+      flush: () => {},
       getActiveSpreadsheet: () => books.active,
-      openById: (id) => books[id]
+      openById: (id) => { if (!books[id]) throw new Error('開けません: ' + id); return books[id]; }
     },
     DriveApp: {
       getFileById: (id) => ({
@@ -157,6 +191,8 @@ function loadGas(dir, { fetchMap = {}, properties = {} } = {}) {
   ctx.__sheets = sheets;
   ctx.__books = books;
   ctx.__fetched = fetched;
+  ctx.__mails = mails;
+  ctx.__triggers = triggers;
   return ctx;
 }
 
